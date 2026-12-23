@@ -191,7 +191,7 @@ sh scripts/run_policy_tests.sh
 | 任务 | 做什么 |
 | --- | --- |
 | `host tests` | 跑全部主机测试 |
-| `build v1`, `build v2` | 下载依赖, 编译对应板型, 再对打好补丁的 SDK 跑文件系统和 OTA 元数据测试. 镜像和 SHA-256 作为构建附件保留 30 天 |
+| `build v1`, `build v2` | 下载依赖, 编译对应板型, 再对打好补丁的 SDK 跑文件系统和 OTA 元数据测试. 镜像, SHA-256 和符号表 (`symbols-v1`, `symbols-v2`) 作为构建附件保留 30 天. 链接顺序随机器变化, 镜像不是逐字节可复现的, 比较两次构建用符号表 |
 | `release` | 只在推送标签时运行. `firmware-v15.50` 对应 V1 `1.15.50` 和 V2 `2.15.50`, 发一个 Release; 带后缀的 `firmware-v15.50-rc1` 发成 Pre-release. 它先核对标签和版本头一致, 附件是两块板的 `main.bin`, 声明文件和 SHA-256. Release 的说明取自 [`release-notes/`](release-notes/) 下同版本号的文件, 末尾自动附上校验值. 都不标成 Latest |
 
 ## 第三方组件
