@@ -22,7 +22,7 @@
 
 DayoTag is a 24H AI memory wearable made personal, paired with a memory agent. It turns the sounds and important moments that naturally happen during your day into personal memories you can revisit, question, and act on — and the longer you wear it, the better it knows you.
 
-**Get started:** [Download the Android APK](https://github.com/Tobey0727/DayoTag/releases) · [User Guide](docs/USER_GUIDE.md) · [Hardware files](https://oshwhub.com/eda_kqtkoxdx/project_bpeoomns) · [Report an issue](https://github.com/Tobey0727/DayoTag/issues)
+**Get started:** [Download the Android APK](https://github.com/Tobey0727/DayoTag/releases) · [User Guide](docs/USER_GUIDE.md) · [Hardware files](https://oshwhub.com/eda_kqtkoxdx/project_bpeoomns) · [Report an issue](https://github.com/Tobey0727/DayoTag/issues) · [Firmware source](https://github.com/ai-maker-lab/DayoTag/tree/firmware)
 
 ## Your memories, under your control
 

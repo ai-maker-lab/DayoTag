@@ -18,7 +18,7 @@
 
 DayoTag 是一枚24H AI记忆个性化配饰，并配备记忆Agent。它把一天里自然发生的声音和重要时刻，整理成可回看、可追问、可继续行动的个人记忆；戴得越久，也越懂你。
 
-**立即开始：** [下载 Android APK](https://github.com/Tobey0727/DayoTag/releases) · [查看使用指南](docs/USER_GUIDE.md) · [查看硬件资料](https://oshwhub.com/eda_kqtkoxdx/project_bpeoomns) · [反馈问题](https://github.com/Tobey0727/DayoTag/issues) · [加入交流群](#联系与交流)
+**立即开始：** [下载 Android APK](https://github.com/Tobey0727/DayoTag/releases) · [查看使用指南](docs/USER_GUIDE.md) · [查看硬件资料](https://oshwhub.com/eda_kqtkoxdx/project_bpeoomns) · [反馈问题](https://github.com/Tobey0727/DayoTag/issues) · [加入交流群](#联系与交流) · [固件源码](https://github.com/ai-maker-lab/DayoTag/tree/firmware)
 
 <p align="center">
   <img src="assets/readme/dayotag-life-companion.png" width="100%" alt="DayoTag AI 记忆配饰生活场景">
