@@ -1,0 +1,15 @@
+/*
+ * 版本首位由 MICBAND_HW_V2 选择, 后两段共用 MICBAND_FW_VERSION_TAIL.
+ * 启动日志和 device_status.fw_version 使用组合后的 MICBAND_FW_VERSION.
+ * 改动版本号时只修改 MICBAND_FW_VERSION_TAIL 一处.
+ */
+#ifndef MICBAND_VERSION_H
+#define MICBAND_VERSION_H
+
+#define MICBAND_FW_VERSION_TAIL ".15.50"
+#ifdef MICBAND_HW_V2
+#define MICBAND_FW_VERSION "2" MICBAND_FW_VERSION_TAIL
+#else
+#define MICBAND_FW_VERSION "1" MICBAND_FW_VERSION_TAIL
+#endif
+#endif /* MICBAND_VERSION_H */

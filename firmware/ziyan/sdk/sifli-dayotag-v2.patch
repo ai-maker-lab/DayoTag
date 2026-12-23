@@ -1,0 +1,1420 @@
+diff --git a/example/boot_loader/project/butterflmicro/board/SConscript b/example/boot_loader/project/butterflmicro/board/SConscript
+index 2e5d355b..7ed8d8a3 100644
+--- a/example/boot_loader/project/butterflmicro/board/SConscript
++++ b/example/boot_loader/project/butterflmicro/board/SConscript
+@@ -7,6 +7,13 @@ src = Glob('*.c')
+ path =  [cwd]
+ 
+ CPPDEFINES = []
++# The boot child uses its own rtconfig, so the app's MICBAND_HW_V2 cannot be
++# assumed here. Explicit board selection prevents V1 charger code in V2.
++_micband_board = GetBoardName() or ''
++if _micband_board.startswith('sf32lb52-micband-v1'):
++    CPPDEFINES += ['MICBAND_BOOT_GUARD_V1']
++elif _micband_board.startswith('sf32lb52-micband-v2'):
++    CPPDEFINES += ['MICBAND_BOOT_GUARD_V2']
+ if GetDepend('CFG_BOOTROM'):
+     SrcRemove(src,'board_psram.c')
+ if GetDepend('CFG_BOOTLOADER') and not GetDepend('CFG_BOOTROM'):
+diff --git a/example/boot_loader/project/butterflmicro/board/main.c b/example/boot_loader/project/butterflmicro/board/main.c
+index dff8e2fa..23cf88c8 100644
+--- a/example/boot_loader/project/butterflmicro/board/main.c
++++ b/example/boot_loader/project/butterflmicro/board/main.c
+@@ -420,6 +420,12 @@ void hw_preinit0(void)
+     boot_ram();
+ }
+ 
++#if defined(MICBAND_BOOT_GUARD_V1) || defined(MICBAND_BOOT_GUARD_V2)
++#include "micband_boot_guard.inc"
++#else
++#define micband_storm_guard() ((void)0)
++#endif
++
+ /**************************main**************************************/
+ #if defined(__CC_ARM) || defined(__CLANG_ARM)
+     int main(void)
+@@ -438,6 +444,7 @@ void hw_preinit0(void)
+ 
+         // 4. Check boot mode.
+         HAL_MspInit();
++        micband_storm_guard();
+ 
+         // 5. Boot images
+ #ifdef CFG_BOOTROM
+@@ -463,6 +470,7 @@ void hw_preinit0(void)
+ 
+         // 5. Check boot mode.
+         HAL_MspInit();
++        micband_storm_guard();
+ 
+         // 6. Boot images
+ #ifdef CFG_BOOTROM
+@@ -480,4 +488,4 @@ void hw_preinit0(void)
+         ;
+ 
+     return HAL_OK;
+-}
+\ No newline at end of file
++}
+diff --git a/example/boot_loader/project/butterflmicro/board/micband_boot_guard.inc b/example/boot_loader/project/butterflmicro/board/micband_boot_guard.inc
+new file mode 100644
+index 00000000..7b1794f9
+--- /dev/null
++++ b/example/boot_loader/project/butterflmicro/board/micband_boot_guard.inc
+@@ -0,0 +1,185 @@
++/*
++ * micband boot-reset storm guard.
++ * The board SDK patch includes this file from butterflmicro/board/main.c and
++ * defines MICBAND_BOOT_GUARD_V1 or MICBAND_BOOT_GUARD_V2 in the bootloader.
++ *
++ * When the battery is deeply discharged, the ROM stage can get stuck in a
++ * reset storm. Once the bootloader runs, this guard takes over:
++ * 1) Trigger after 3 consecutive boots without application clearing the counter.
++ * 2) V1 enables the internal charger (300mA CC, 30mA precharge). While VBUS is
++ * present, hold for at most 15 minutes; shorten to 30 seconds when CV, EOC
++ * or above-recharge status is already set. Sleep when VBUS is absent.
++ * 3) V2 uses an external charger. Clear the counter and sleep until key wake.
++ *
++ * The counter lives in hwp_hpsys_aon->RESERVE1 (the 10 RTC backup registers
++ * are used by the SDK; RESERVE0 is the SDK ram-hook). The upper 24 bits hold
++ * the magic 0xB00700 so random values are ignored; clearing the battery clears
++ * the counter. The application writes 0xB0070000 after its low-battery boot
++ * gate passes, so normal boots never trigger this guard.
++ */
++
++#define MICBAND_GUARD_MAGIC   0xB0070000u
++#define MICBAND_GUARD_CNT_MSK 0x000000FFu
++#define MICBAND_GUARD_TRIP    3u
++#define MICBAND_GUARD_HOLD_S  (15u * 60u)
++
++#if !defined(MICBAND_BOOT_GUARD_V1) && !defined(MICBAND_BOOT_GUARD_V2)
++#error "Micband boot guard requires an explicit board, not SDK default charger assumptions"
++#endif
++
++/* Keep in sync with the application parameters in micband_sf32_charger.c */
++#define MICBAND_GUARD_CHG_CC_MA      (300)
++#define MICBAND_GUARD_CHG_PRECC_MA   (30.0f)
++#define MICBAND_GUARD_CHG_FULL_MV    (4200)
++#define MICBAND_GUARD_CHG_REP_MV     (4200 - 135)
++#define MICBAND_GUARD_CHG_VHIGH_MV   (4800)
++#define MICBAND_GUARD_CHG_EOC_PCT    (10)
++#define MICBAND_GUARD_CAL_CC_MN      (0x8)
++#define MICBAND_GUARD_CAL_CC_MP      (0x14)
++#define MICBAND_GUARD_CAL_CV_VCTRL   (0x27)
++#define MICBAND_GUARD_CAL_BG_VREF    (0x7)
++
++static void micband_guard_delay_s(uint32_t seconds)
++{
++    for (uint32_t s = 0; s < seconds; ++s)
++    {
++        for (int i = 0; i < 100; ++i)
++        {
++            HAL_Delay_us(10000); /* 10ms x100 = 1s; short intervals avoid counter overflow */
++        }
++    }
++}
++
++static void micband_storm_guard(void)
++{
++    uint32_t v = hwp_hpsys_aon->RESERVE1;
++    uint32_t cnt = ((v & ~MICBAND_GUARD_CNT_MSK) == MICBAND_GUARD_MAGIC)
++                       ? (v & MICBAND_GUARD_CNT_MSK)
++                       : 0u;
++    cnt += 1u;
++    hwp_hpsys_aon->RESERVE1 =
++        MICBAND_GUARD_MAGIC | (cnt > 255u ? 255u : cnt);
++    if (cnt < MICBAND_GUARD_TRIP)
++        return;
++
++    boot_uart_tx(hwp_usart1, (uint8_t *)"MBGUARD\n", 8);
++
++#ifdef MICBAND_BOOT_GUARD_V1
++    /* Configure the charger with the same fallback calibration values as the
++ * application (no factory calibration); the guard only needs the recovery
++ * settings, and precise calibration remains in the application. */
++    static PMU_ChgHandleTypeDef chg;
++    PMU_ChgCalParamTypeDef cal;
++    memset(&chg, 0, sizeof(chg));
++    memset(&cal, 0, sizeof(cal));
++    cal.cc_mn = MICBAND_GUARD_CAL_CC_MN;
++    cal.cc_mp = MICBAND_GUARD_CAL_CC_MP;
++    cal.cv_vctrl = MICBAND_GUARD_CAL_CV_VCTRL;
++    cal.bg = MICBAND_GUARD_CAL_BG_VREF;
++    cal.rep_vctrl = MICBAND_GUARD_CAL_CV_VCTRL - 7;
++    if (HAL_PMU_ChgInit(&chg, &cal) == HAL_OK)
++    {
++        HAL_PMU_ChgConfigTargetVolt(&chg, MICBAND_GUARD_CHG_FULL_MV);
++        HAL_PMU_ChgConfigRepVolt(&chg, MICBAND_GUARD_CHG_REP_MV);
++        HAL_PMU_ChgConfigVbatHighVolt(&chg, MICBAND_GUARD_CHG_VHIGH_MV);
++        HAL_PMU_ChgConfigCcCurrent(&chg, MICBAND_GUARD_CHG_CC_MA);
++        HAL_PMU_ChgConfigPreCcCurrent(&chg, MICBAND_GUARD_CHG_PRECC_MA);
++        HAL_PMU_ChgConfigEocCc(&chg, MICBAND_GUARD_CHG_EOC_PCT);
++        HAL_PMU_ChgEnable(&chg, true);
++    }
++    HAL_PMU_EnableChgWakeup();
++
++    int vbus = HAL_PMU_ChgReadStatus(&chg, PMU_CHG_IRQ_VBUS_RDY) > 0;
++    if (vbus)
++    {
++        /* Charge-level check: the guard is meant for deeply discharged
++ * batteries (CC or precharge stage). If the charger already reports
++ * CV/EOC (battery above ~4.0V), use a 30-second hold only to debounce
++ * a tightly repeated boot loop instead of keeping the screen dark. */
++        uint32_t hold_s = MICBAND_GUARD_HOLD_S;
++        {
++            int cv   = HAL_PMU_ChgReadStatus(&chg, PMU_CHG_IRQ_CV) > 0;
++            int eoc  = HAL_PMU_ChgReadStatus(&chg, PMU_CHG_IRQ_EOC) > 0;
++            int high = HAL_PMU_ChgReadStatus(&chg, PMU_CHG_IRQ_ABOVE_REP) > 0;
++            if (cv || eoc || high)
++            {
++                hold_s = 30u;
++                boot_uart_tx(hwp_usart1, (uint8_t *)"MBGUARD HIBATT\n", 15);
++            }
++        }
++        /* VBUS present: hold in bootloader for recovery (no flash image or
++ * application running); poll the power key every second and VBUS every
++ * 10 seconds. */
++        boot_uart_tx(hwp_usart1, (uint8_t *)"MBGUARD HOLD\n", 13);
++        /* Key exit: a level flip that stays changed for at least 2 seconds
++ * counts as a long press and reboots with a cleared counter. Edge-based
++ * detection is polarity-independent; PA34 is GPIO_A34. */
++        GPIO_TypeDef *kgpio = hwp_gpio1;
++        /* Explicitly configure PA34 as a GPIO input with no pull, matching the
++ * application; pad state after reset may not be connected to the GPIO
++ * block, which would read 0 permanently. */
++        HAL_PIN_Set(PAD_PA34, GPIO_A34, PIN_NOPULL, 1);
++        const int key_base = (int)HAL_GPIO_ReadPin(kgpio, 34);
++        uint32_t key_flip_s = 0;
++        int user_exit = 0;
++        for (uint32_t held = 0; held < hold_s && !user_exit; held += 1u)
++        {
++            micband_guard_delay_s(1u);
++            if ((held % 10u) == 0u &&
++                HAL_PMU_ChgReadStatus(&chg, PMU_CHG_IRQ_VBUS_RDY) <= 0)
++            {
++                vbus = 0;
++                break;
++            }
++            if ((int)HAL_GPIO_ReadPin(kgpio, 34) != key_base)
++            {
++                if (++key_flip_s >= 2u) user_exit = 1;
++            }
++            else
++            {
++                key_flip_s = 0;
++            }
++        }
++        if (user_exit)
++        {
++            hwp_hpsys_aon->RESERVE1 = MICBAND_GUARD_MAGIC;
++            boot_uart_tx(hwp_usart1, (uint8_t *)"MBGUARD KEYEXIT\n", 16);
++            HAL_PMU_Reboot();
++        }
++        if (vbus)
++        {
++            /* Hold period elapsed; clear the counter and give the application a fresh boot attempt. */
++            hwp_hpsys_aon->RESERVE1 = MICBAND_GUARD_MAGIC;
++            boot_uart_tx(hwp_usart1, (uint8_t *)"MBGUARD RETRY\n", 14);
++            HAL_PMU_Reboot();
++        }
++    }
++
++#else
++    /* V2 has an independent LGS4056 and floating SoC VBUS. Do not initialize
++ * the V1 internal charger or infer charge presence from its registers.
++ * Preserve the existing storm-hibernate fallback. Clear its counter so a
++ * later physical key wake gets a fresh boot attempt instead of re-sleeping
++ * forever before the application can clear the storm counter. */
++    hwp_hpsys_aon->RESERVE1 = MICBAND_GUARD_MAGIC;
++    boot_uart_tx(hwp_usart1, (uint8_t *)"MBGUARD V2 KEYWAKE\n", 18);
++#endif
++
++    /* Both boards configure PA34 as wake key; only V1 also enables VBUS plug-in wakeup. */
++    boot_uart_tx(hwp_usart1, (uint8_t *)"MBGUARD SLEEP\n", 14);
++    /* Cut the SD NAND rail before sleeping (EnterHibernate only turns off
++ * LDO2, not LDO3; a powered NAND with floating chip-select leaks current).
++ * The bootloader rtconfig has no board macro, so always execute this:
++ * clearing an already-off rail is a no-op. */
++    HAL_PIN_Set_Analog(PAD_PA24, 1);
++    HAL_PIN_Set_Analog(PAD_PA25, 1);
++    HAL_PIN_Set_Analog(PAD_PA28, 1);
++    HAL_PIN_Set_Analog(PAD_PA29, 1);
++    HAL_PMU_ConfigPeriLdo(PMU_PERI_LDO3_3V3, false, true);
++    HAL_PMU_SelectWakeupPin(0, 34 - 24);
++    HAL_PMU_EnablePinWakeup(0, 2);
++    HAL_PMU_EnterHibernate();
++    while (1)
++    {
++    }
++}
+diff --git a/middleware/dfu/dfu_ctrl.c b/middleware/dfu/dfu_ctrl.c
+index 903d3bf0..5891fe6b 100644
+--- a/middleware/dfu/dfu_ctrl.c
++++ b/middleware/dfu/dfu_ctrl.c
+@@ -6,6 +6,7 @@
+ 
+ #include <stdio.h>
+ #include <stdint.h>
++#include <stddef.h>
+ #include <string.h>
+ #include <stdlib.h>
+ #include <rtthread.h>
+@@ -56,8 +57,31 @@ OS_SEM_DECLAR(g_dfu_ctrl_sem);
+ 
+ 
+ static rt_thread_t ble_dfu_package_flash_thread_start();
++static void dfu_flash_exit_msg_send(void);
+ 
+ static dfu_ctrl_env_t g_dfu_ctrl_env;
++static int dfu_install_metadata_store(dfu_ctrl_env_t *env);
++
++/* DayoTag: fail closed in images without the authenticated application bridge. */
++int micband_dfu_session_hooks_version(void) { return 1; }
++__attribute__((weak)) int micband_ota_transfer_start(uint32_t length, uint32_t packets, uint32_t crc, uint32_t completed)
++{ (void)length; (void)packets; (void)crc; (void)completed; return 0; }
++__attribute__((weak)) int micband_ota_packet_allowed(uint32_t length, uint32_t packets, uint32_t crc)
++{ (void)length; (void)packets; (void)crc; return 0; }
++__attribute__((weak)) int micband_ota_transfer_progress(uint32_t length, uint32_t packets, uint32_t crc, uint32_t completed)
++{ (void)length; (void)packets; (void)crc; (void)completed; return 0; }
++__attribute__((weak)) void micband_ota_transfer_finish(int success) { (void)success; }
++__attribute__((weak)) int micband_ota_transport_allowed(uint8_t conn_index)
++{ (void)conn_index; return 0; }
++__attribute__((weak)) int micband_ota_prepare_install(void) { return 0; }
++__attribute__((weak)) int micband_ota_commit_install(void) { return 0; }
++__attribute__((weak)) void micband_ota_abort_install(void) { }
++/* 1 = cancellable preparation, 2 = writing install metadata / reboot pending. */
++static volatile uint8_t g_dfu_install_pending;
++int micband_dfu_install_task_active(void) { return g_dfu_install_pending; }
++static uint32_t g_dfu_written_count;
++static uint8_t g_dfu_write_failed;
++static uint8_t g_dfu_close_requested;
+ 
+ 
+ static void dfu_ctrl_init_env(void)
+@@ -206,6 +230,7 @@ int dfu_ctrl_init(void)
+     env->dfu_flash_thread = NULL;
+     env->mb_handle = NULL;
+     dfu_sec_init();
++    g_dfu_written_count = env->prog.current_count;
+     return 0;
+ }
+ #ifdef FDB_USING_FILE_MODE
+@@ -263,7 +288,21 @@ static void dfu_image_package_start_handler(dfu_ctrl_env_t *env, uint8_t *data,
+     uint16_t status = DFU_ERR_NO_ERR;
+     uint8_t erase_directly = 0;
+ 
++    /* A previous writer must drain/close before a new START can replace its metadata. */
++    if (!data || (len != sizeof(dfu_image_package_start_req_t) &&
++                  len != sizeof(dfu_image_package_start_req_new_t)) || env->dfu_flash_thread ||
++        g_dfu_install_pending)
++    {
++        dfu_image_package_start_rsp(env, DFU_ERR_NOT_READY, g_dfu_written_count);
++        return;
++    }
++
+     uint8_t *aligned_data = malloc(len);
++    if (!aligned_data)
++    {
++        dfu_image_package_start_rsp(env, DFU_ERR_NOT_READY, g_dfu_written_count);
++        return;
++    }
+     memcpy(aligned_data, data, len);
+ 
+     uint32_t file_len;
+@@ -292,6 +331,22 @@ static void dfu_image_package_start_handler(dfu_ctrl_env_t *env, uint8_t *data,
+ 
+ 
+ 
++    uint32_t completed_count = 0;
++    if (file_len == env->prog.all_length && packet_count == env->prog.all_count && crc_value == env->prog.crc)
++        completed_count = g_dfu_written_count;
++    if (file_len == 0 || file_len > DFU_DOWNLOAD_REGION_SIZE ||
++            packet_count != 1u + (file_len - 1u) / 2048u ||
++            !micband_ota_transfer_start(file_len, packet_count, crc_value, completed_count))
++    {
++        free(aligned_data);
++        dfu_image_package_start_rsp(env, DFU_ERR_NOT_READY, completed_count);
++        return;
++    }
++    g_dfu_write_failed = 0;
++    g_dfu_close_requested = 0;
++    env->prog.current_count = completed_count;
++    g_dfu_written_count = completed_count;
++
+     if (env->dfu_flash_thread == NULL)
+     {
+         LOG_I("use dfu thread");
+@@ -307,22 +362,36 @@ static void dfu_image_package_start_handler(dfu_ctrl_env_t *env, uint8_t *data,
+         os_sem_create(g_dfu_ctrl_sem, 0);
+ #endif
+         env->dfu_flash_thread = ble_dfu_package_flash_thread_start();
++        if (!env->dfu_flash_thread)
++        {
++            micband_ota_transfer_finish(0);
++            free(aligned_data);
++            dfu_image_package_start_rsp(env, DFU_ERR_NOT_READY, completed_count);
++            return;
++        }
+ 
+         if (g_dfu_ctrl_sem)
+         {
+-            os_sem_take(g_dfu_ctrl_sem, RT_WAITING_FOREVER);
++            if (os_sem_take(g_dfu_ctrl_sem, rt_tick_from_millisecond(10000)) != RT_EOK)
++            {
++                g_dfu_write_failed = 1;
++                g_dfu_close_requested = 1;
++                micband_ota_transfer_finish(0);
++                free(aligned_data);
++                dfu_image_package_start_rsp(env, DFU_ERR_NOT_READY, completed_count);
++                return;
++            }
+             LOG_I("sem taken");
+         }
+     }
+ 
+-    uint32_t completed_count = 0;
+     // check resume
+     if (file_len == env->prog.all_length &&
+             packet_count == env->prog.all_count &&
+             crc_value == env->prog.crc)
+     {
+         LOG_I("resume at %d", env->prog.current_count);
+-        completed_count = env->prog.current_count;
++        completed_count = g_dfu_written_count;
+     }
+ 
+     do
+@@ -401,6 +470,7 @@ static void dfu_image_package_start_handler(dfu_ctrl_env_t *env, uint8_t *data,
+     {
+         env->prog.state = DFU_CTRL_TRAN_START;
+     }
++    else micband_ota_transfer_finish(0);
+     free(aligned_data);
+ 
+     if (completed_count != 0 || (completed_count == 0 && erase_directly == 1) || status != DFU_ERR_NO_ERR)
+@@ -438,13 +508,27 @@ static void dfu_package_image_packet_handler(dfu_ctrl_env_t *env, uint8_t *data,
+ 
+     do
+     {
+-        if (env->prog.state != DFU_CTRL_TRAN_START)
++        if (env->prog.state != DFU_CTRL_TRAN_START || g_dfu_write_failed ||
++                !micband_ota_packet_allowed(env->prog.all_length, env->prog.all_count, env->prog.crc))
+         {
+             status = DFU_ERR_NOT_READY;
+             break;
+         }
+ 
++        if (!data || len < offsetof(dfu_image_package_packet_t, data))
++        {
++            status = DFU_ERR_GENERAL_ERR;
++            break;
++        }
+         dfu_image_package_packet_t *packet = (dfu_image_package_packet_t *)data;
++        if (packet->data_len == 0 || packet->data_len > 2048 ||
++                packet->data_len != len - offsetof(dfu_image_package_packet_t, data) ||
++                packet->packet_index > env->prog.all_count ||
++                (packet->packet_index < env->prog.all_count && packet->data_len != 2048))
++        {
++            status = DFU_ERR_GENERAL_ERR;
++            break;
++        }
+         if (packet->packet_index != env->prog.current_count + 1)
+         {
+             LOG_I
+@@ -488,24 +572,41 @@ static void dfu_package_image_packet_handler(dfu_ctrl_env_t *env, uint8_t *data,
+             rt_memcpy(fwrite->data, packet->data, packet->data_len);
+ 
+             rt_err_t mb_ret = rt_mb_send(env->mb_handle, (rt_uint32_t)fwrite);
+-            env->prog.current_count++;
+-            while (mb_ret != RT_EOK)
++            for (unsigned attempt = 0; mb_ret != RT_EOK && attempt < 20; ++attempt)
+             {
+-                LOG_I("MB RET %d", mb_ret);
++                if (!micband_ota_packet_allowed(env->prog.all_length, env->prog.all_count, env->prog.crc)) break;
+                 rt_thread_mdelay(100);
+-                rt_mb_send(env->mb_handle, (rt_uint32_t)fwrite);
++                mb_ret = rt_mb_send(env->mb_handle, (rt_uint32_t)fwrite);
+             }
++            if (mb_ret != RT_EOK)
++            {
++                rt_free(fwrite);
++                status = DFU_ERR_NOT_READY;
++                retrans = 1;
++                break;
++            }
++            env->prog.current_count++;
+             return;
+         }
+         else
+         {
+-            dfu_flash_write(DFU_DOWNLOAD_REGION_START_ADDR + 2048 * env->prog.current_count, packet->data, packet->data_len);
+-
++            if (dfu_flash_write(DFU_DOWNLOAD_REGION_START_ADDR + 2048 * env->prog.current_count, packet->data, packet->data_len) != 0)
++            {
++                status = DFU_ERR_FLASH;
++                micband_ota_transfer_finish(0);
++                break;
++            }
+             env->prog.current_count++;
++            g_dfu_written_count = env->prog.current_count;
++            if (!micband_ota_transfer_progress(env->prog.all_length, env->prog.all_count, env->prog.crc, g_dfu_written_count))
++            {
++                status = DFU_ERR_NOT_READY;
++                micband_ota_transfer_finish(0);
++            }
+         }
+     }
+     while (0);
+-    dfu_package_image_packet_rsp(env, status, retrans, env->prog.current_count);
++    dfu_package_image_packet_rsp(env, status, retrans, g_dfu_written_count);
+ }
+ 
+ static void dfu_image_package_end_rsp(dfu_ctrl_env_t *env, uint16_t result)
+@@ -523,12 +624,14 @@ static dfu_package_install_packet_t *dfu_package_header_alloc(uint32_t data_addr
+     uint8_t remote_version;
+     uint16_t image_count;
+     uint32_t image_maglc;
++    const uint32_t package_length = dfu_ctrl_get_env()->prog.all_length;
++    if (package_length < 12 || package_length > DFU_DOWNLOAD_REGION_SIZE) return NULL;
+ 
+-    dfu_flash_read(data_addr, (uint8_t *)&image_maglc, 4);
+-    dfu_flash_read(data_addr + 4, (uint8_t *)&remote_version, 1);
+-    dfu_flash_read(data_addr + 4 + 2, (uint8_t *)&image_count, 2);
++    if (dfu_flash_read(data_addr, (uint8_t *)&image_maglc, 4) != 0 ||
++        dfu_flash_read(data_addr + 4, (uint8_t *)&remote_version, 1) != 0 ||
++        dfu_flash_read(data_addr + 6, (uint8_t *)&image_count, 2) != 0) return NULL;
+ 
+-    if (image_maglc != SEC_CONFIG_MAGIC)
++    if (image_maglc != SEC_CONFIG_MAGIC || image_count == 0 || image_count > 255)
+     {
+         LOG_E("magic error");
+         return NULL;
+@@ -540,14 +643,17 @@ static dfu_package_install_packet_t *dfu_package_header_alloc(uint32_t data_addr
+ 
+     uint16_t info_len = 6 * image_count;
+     uint16_t read_len = sizeof(dfu_package_install_packet_t) + info_len;
++    if (read_len > package_length) { free(packet); return NULL; }
+     uint8_t *p_data = malloc(read_len);
+ 
+     uint8_t *data = p_data;
+ 
+-    OS_ASSERT(p_data);
+-    OS_ASSERT(packet);
+-
+-    dfu_flash_read(data_addr, data, read_len);
++    if (!p_data || !packet || dfu_flash_read(data_addr, data, read_len) != 0)
++    {
++        free(p_data);
++        free(packet);
++        return NULL;
++    }
+ 
+     memcpy((uint8_t *)&packet->magic, data, 4);
+     data += 4;
+@@ -579,9 +685,18 @@ static dfu_package_install_packet_t *dfu_package_header_alloc(uint32_t data_addr
+         memcpy((uint8_t *)&image_info[i].len, data, 4);
+         data += 4;
+ 
++        if (image_info[i].len == 0 || offset > package_length ||
++            image_info[i].len > package_length - offset)
++        {
++            free(p_data);
++            free(packet);
++            return NULL;
++        }
++
+         image_info[i].offset = offset;
+         offset += image_info[i].len;
+     }
++    if (offset != package_length) { free(p_data); free(packet); return NULL; }
+ 
+     // for (uint8_t i = 0; i < packet->image_count; i++)
+     // {
+@@ -599,18 +714,18 @@ static void dfu_package_header_free(uint8_t *data)
+     free(data);
+ }
+ 
+-static void dfu_install_flag_update(uint8_t is_installing)
++static int dfu_install_flag_update(uint8_t is_installing)
+ {
+     int8_t flash_type = dfu_get_flash_type(DFU_DOWNLOAD_REGION_START_ADDR);
+ 
+     if (flash_type == DFU_FLASH_TYPE_NOR)
+     {
+         uint8_t current_state;
+-        dfu_flash_read(DFU_DOWNLOAD_REGION_START_ADDR + 5, &current_state, 1);
++        if (dfu_flash_read(DFU_DOWNLOAD_REGION_START_ADDR + 5, &current_state, 1) != 0) return -1;
+         if (current_state != 0xFF && current_state != DFU_PACKAGE_INSTALL)
+         {
+             LOG_W("install state not init %d", current_state);
+-            return;
++            return -1;
+         }
+ 
+         if (is_installing != 0)
+@@ -624,7 +739,7 @@ static void dfu_install_flag_update(uint8_t is_installing)
+             current_state = DFU_PACKAGE_INSTALL_FINISH;
+         }
+ 
+-        dfu_flash_write(DFU_DOWNLOAD_REGION_START_ADDR + 5, &current_state, 1);
++        if (dfu_flash_write(DFU_DOWNLOAD_REGION_START_ADDR + 5, &current_state, 1) != 0) return -1;
+         LOG_I("dfu_install_flag_update update to %d", is_installing);
+     }
+     else
+@@ -633,10 +748,10 @@ static void dfu_install_flag_update(uint8_t is_installing)
+ 
+         if (DFU_INFO_REGION_START_ADDR == FLASH_UNINIT_32)
+         {
+-            return;
++            return -1;
+         }
+         dfu_install_info install_info;
+-        dfu_flash_read(DFU_INFO_REGION_START_ADDR, (uint8_t *)&install_info, sizeof(dfu_install_info));
++        if (dfu_flash_read(DFU_INFO_REGION_START_ADDR, (uint8_t *)&install_info, sizeof(dfu_install_info)) != 0) return -1;
+ 
+         if (install_info.magic != SEC_CONFIG_MAGIC)
+         {
+@@ -653,10 +768,11 @@ static void dfu_install_flag_update(uint8_t is_installing)
+             install_info.install_state = DFU_PACKAGE_INSTALL_FINISH;
+         }
+ 
+-        dfu_flash_erase(DFU_INFO_REGION_START_ADDR, 0x20000);
+-        dfu_flash_write(DFU_INFO_REGION_START_ADDR, (uint8_t *)&install_info, sizeof(dfu_install_info));
++        if (dfu_flash_erase(DFU_INFO_REGION_START_ADDR, 0x20000) != 0 ||
++            dfu_flash_write(DFU_INFO_REGION_START_ADDR, (uint8_t *)&install_info, sizeof(dfu_install_info)) != 0) return -1;
+         LOG_I("dfu_install_flag_update update to %d", is_installing);
+     }
++    return 0;
+ }
+ 
+ static uint8_t dfu_package_install(uint8_t type)
+@@ -706,10 +822,8 @@ static uint8_t dfu_package_install(uint8_t type)
+         uint32_t process_len = 0;
+         uint32_t read_len = 2048;
+ 
+-        while (addr_offset <= image_length)
++        while (addr_offset < image_length)
+         {
+-            dfu_flash_read(crc_addr + addr_offset, buffer, read_len);
+-
+             if (process_len + read_len > image_length)
+             {
+                 check_len = image_length - process_len;
+@@ -719,11 +833,19 @@ static uint8_t dfu_package_install(uint8_t type)
+                 check_len = read_len;
+             }
+ 
++            if (dfu_flash_read(crc_addr + addr_offset, buffer, check_len) != 0)
++            {
++                dfu_package_header_free((uint8_t *)packet);
++                packet = NULL;
++                break;
++            }
++
+             cal_crc = crc32_update(cal_crc, buffer, check_len);
+             process_len += check_len;
+ 
+             addr_offset += read_len;
+         }
++        if (!packet) break;
+ 
+         // align crc, for further use
+         // while (addr_offset <= image_length) {
+@@ -759,16 +881,21 @@ static uint8_t dfu_package_install(uint8_t type)
+ 
+         if (type == PACKAGE_INSTALL_TYPE_IMAGE)
+         {
+-            dfu_install_flag_update(1);
++            if (dfu_install_flag_update(1) != 0)
++            {
++                dfu_package_header_free((uint8_t *)packet);
++                break;
++            }
+         }
+ 
++        int image_result = 0;
+         for (int i = 0; i < packet->image_count; i++)
+         {
+             if (type == PACKAGE_INSTALL_TYPE_IMAGE)
+             {
+                 if (image_info[i].id != DFU_IMG_ID_OTA_MANAGER)
+                 {
+-                    dfu_image_install_flash_package(env, image_info[i].id, image_info[i].len, image_info[i].offset, image_info[i].flag);
++                    image_result = dfu_image_install_flash_package(env, image_info[i].id, image_info[i].len, image_info[i].offset, image_info[i].flag);
+                 }
+             }
+             else
+@@ -776,15 +903,26 @@ static uint8_t dfu_package_install(uint8_t type)
+                 if (image_info[i].id == DFU_IMG_ID_OTA_MANAGER)
+                 {
+                     LOG_I("update ota manager");
+-                    dfu_image_install_flash_package(env, image_info[i].id, image_info[i].len, image_info[i].offset, image_info[i].flag);
++                    image_result = dfu_image_install_flash_package(env, image_info[i].id, image_info[i].len, image_info[i].offset, image_info[i].flag);
+                 }
+             }
++            if (image_result != 0) break;
++        }
++
++        if (image_result != 0)
++        {
++            dfu_package_header_free((uint8_t *)packet);
++            break;
+         }
+ 
+         LOG_I("install finish");
+         if (type == PACKAGE_INSTALL_TYPE_IMAGE)
+         {
+-            dfu_install_flag_update(0);
++            if (dfu_install_flag_update(0) != 0)
++            {
++                dfu_package_header_free((uint8_t *)packet);
++                break;
++            }
+         }
+ 
+         install_result = DFU_ERR_NO_ERR;
+@@ -794,14 +932,39 @@ static uint8_t dfu_package_install(uint8_t type)
+ 
+     if (type == PACKAGE_INSTALL_TYPE_IMAGE)
+     {
+-        HAL_Set_backup(RTC_BAKCUP_OTA_FORCE_MODE, DFU_FORCE_MODE_REBOOT_TO_USER);
++        if (install_result != DFU_ERR_NO_ERR)
++        {
++            /* Never boot an HCPU image that was only partially written. Keep
++             * the installer resident; a flash failure requires recovery. */
++            LOG_E("package install failed; remain in DFU, no user-image reboot");
++            return install_result;
++        }
+         env->prog.state = DFU_CTRL_PACKAGE_INSTALL;
+-        dfu_ctrl_update_prog_info(env);
++        if (dfu_install_metadata_store(env) != 0) return DFU_ERR_FLASH;
++        HAL_Set_backup(RTC_BAKCUP_OTA_FORCE_MODE, DFU_FORCE_MODE_REBOOT_TO_USER);
+         HAL_PMU_Reboot();
+     }
+     return install_result;
+ }
+ 
++static int dfu_install_metadata_store(dfu_ctrl_env_t *env)
++{
++#ifdef PKG_USING_FLASHDB
++    struct fdb_blob blob;
++    dfu_download_progress_t *readback = malloc(sizeof(*readback));
++    if (!readback) return -1;
++    int ok = fdb_kv_set_blob(p_dfu_db, DFU_DOWNLOAD_ENV,
++        fdb_blob_make(&blob, &env->prog, sizeof(env->prog))) == FDB_NO_ERR;
++    if (ok) ok = fdb_kv_get_blob(p_dfu_db, DFU_DOWNLOAD_ENV,
++        fdb_blob_make(&blob, readback, sizeof(*readback))) == sizeof(*readback) &&
++        memcmp(readback, &env->prog, sizeof(*readback)) == 0;
++    free(readback);
++    return ok ? 0 : -1;
++#else
++    return -1;
++#endif
++}
++
+ uint8_t dfu_package_install_set()
+ {
+     dfu_ctrl_env_t *env = dfu_ctrl_get_env();
+@@ -810,8 +973,14 @@ uint8_t dfu_package_install_set()
+     LOG_I("dfu_package_install_set %d", ret);
+     if (ret == DFU_ERR_NO_ERR)
+     {
++        const uint16_t previous_state = env->prog.state;
+         env->prog.state = DFU_CTRL_PACKAGE_INSTALL_PREPARE;
+-        dfu_ctrl_update_prog_info(env);
++        if (dfu_install_metadata_store(env) != 0)
++        {
++            env->prog.state = previous_state;
++            (void)dfu_install_metadata_store(env); // best-effort rollback, never arm reboot
++            return DFU_ERR_FLASH;
++        }
+         HAL_Set_backup(RTC_BAKCUP_OTA_FORCE_MODE, DFU_FORCE_MODE_REBOOT_TO_PACKAGE_OTA_MANAGER);
+     }
+ 
+@@ -896,9 +1065,35 @@ static void dfu_ctrl_boot_to_user_fw(void)
+ }
+ 
+ 
+-static void ble_dfu_install_process()
++static void ble_dfu_install_process(void *parameter)
+ {
+-    dfu_package_install_set();
++    dfu_ctrl_env_t *env = dfu_ctrl_get_env();
++    const int from_ble = parameter != NULL;
++    uint8_t status = DFU_ERR_NOT_READY;
++    if (!from_ble || micband_ota_prepare_install())
++    {
++        rt_base_t lock = rt_hw_interrupt_disable();
++        const int committed = !from_ble || micband_ota_commit_install();
++        if (committed) g_dfu_install_pending = 2;
++        rt_hw_interrupt_enable(lock);
++        if (committed) status = dfu_package_install_set();
++    }
++    if (status != DFU_ERR_NO_ERR)
++    {
++        if (from_ble)
++        {
++            micband_ota_transfer_finish(0);
++            micband_ota_abort_install();
++            env->prog.state = DFU_CTRL_IDLE;
++            env->prog.current_count = g_dfu_written_count;
++            dfu_image_package_end_rsp(env, status);
++        }
++        g_dfu_install_pending = 0;
++        return;
++    }
++    /* Success ACK proves the task exists, display is idle, recording sealed,
++     * and the SDK successfully prepared its boot/install metadata. */
++    if (from_ble) dfu_image_package_end_rsp(env, DFU_ERR_NO_ERR);
+ 
+ #ifdef SF32LB55X
+     dfu_bootjump();
+@@ -908,11 +1103,22 @@ static void ble_dfu_install_process()
+ #endif
+ }
+ 
+-static void ble_dfu_start_install_thread()
++static int ble_dfu_start_install_thread(int from_ble)
+ {
+-    rt_thread_t tid;
+-    tid = rt_thread_create("ble_dfu_install", ble_dfu_install_process, NULL, 4096, RT_THREAD_PRIORITY_LOW, 10);
+-    rt_thread_startup(tid);
++    if (g_dfu_install_pending) return 0;
++    rt_thread_t tid = rt_thread_create("ble_dfu_install", ble_dfu_install_process,
++                                     from_ble ? (void *)1 : NULL, 4096, RT_THREAD_PRIORITY_LOW, 10);
++    if (!tid) return 0;
++    g_dfu_install_pending = 1;
++    if (from_ble) micband_ota_transfer_finish(1);
++    if (rt_thread_startup(tid) != RT_EOK)
++    {
++        rt_thread_delete(tid);
++        g_dfu_install_pending = 0;
++        if (from_ble) micband_ota_transfer_finish(0);
++        return 0;
++    }
++    return 1;
+ }
+ 
+ #ifdef PKG_USING_WEBCLIENT
+@@ -972,7 +1178,7 @@ static void download_thread_entry(void *param)
+ {
+     const char *url = (const char *)param;
+     dfu_pan_get(url);
+-    ble_dfu_start_install_thread();
++    ble_dfu_start_install_thread(0);
+ }
+ 
+ void bt_dfu_pan_download(const char *url)
+@@ -983,9 +1189,23 @@ void bt_dfu_pan_download(const char *url)
+ }
+ #endif
+ 
++/* DayoTag authenticated arm_ota gate; overridden by the application. */
++__attribute__((weak)) int micband_ota_install_allowed(void)
++{
++    return 0;
++}
++
+ static void dfu_image_package_end_handler(dfu_ctrl_env_t *env, uint8_t *data, uint16_t len)
+ {
++    (void)data;
++    (void)len;
+     LOG_I("dfu_image_package_end_handler");
++    if (!micband_ota_packet_allowed(env->prog.all_length, env->prog.all_count, env->prog.crc))
++    {
++        /* A different peer may not finish/cancel the owner's transfer. */
++        dfu_image_package_end_rsp(env, DFU_ERR_NOT_READY);
++        return;
++    }
+     uint8_t status = DFU_ERR_NO_ERR;
+     do
+     {
+@@ -995,27 +1215,37 @@ static void dfu_image_package_end_handler(dfu_ctrl_env_t *env, uint8_t *data, ui
+             break;
+         }
+ 
+-        dfu_image_package_end_req_t *packet = (dfu_image_package_end_req_t *)data;
+-        if (env->prog.all_count != env->prog.current_count)
++        if (env->prog.all_count != g_dfu_written_count || g_dfu_write_failed)
+         {
+             status = DFU_ERR_FW_INVALID;
+             break;
+         }
++        if (!micband_ota_install_allowed())
++        {
++            LOG_W("dfu install denied: not armed by authenticated peer");
++            status = DFU_ERR_NOT_READY;
++            break;
++        }
+     }
+     while (0);
+ 
+-    if (env->mb_handle)
++    dfu_flash_exit_msg_send();
++
++    if (status == DFU_ERR_NO_ERR)
+     {
+-        flash_write_package_t *fwrite;
+-        fwrite = rt_malloc(sizeof(flash_write_package_t));
+-        OS_ASSERT(fwrite);
+-        fwrite->msg_type = DFU_FLASH_MSG_TYPE_EXIT;
+-        rt_mb_send(env->mb_handle, (rt_uint32_t)fwrite);
++        /* The checked worker sends END_RSP only after bounded safe preparation. */
++        if (ble_dfu_start_install_thread(1)) return;
++        status = DFU_ERR_NOT_READY;
++    }
++    {
++        micband_ota_transfer_finish(0);
++        micband_ota_abort_install();
++        dfu_image_package_end_rsp(env, status);
++        LOG_W("dfu install skipped, status=%d", status);
++        env->prog.state = DFU_CTRL_IDLE;
++        /* Keep the durable prefix for a later authenticated same-package resume. */
++        env->prog.current_count = g_dfu_written_count;
+     }
+-
+-    dfu_image_package_end_rsp(env, status);
+-    // directly install may cause bluetooth stack overflow
+-    ble_dfu_start_install_thread();
+ }
+ 
+ 
+@@ -1032,13 +1262,14 @@ static void ble_dfu_package_flash()
+     {
+         os_sem_release(g_dfu_ctrl_sem);
+     }
++    if (!env->mb_handle || g_dfu_write_failed) thread_run = 0;
+ 
+     while (thread_run)
+     {
+         flash_write_package_t *fwrite;
+-        uint32_t p;
++        rt_uint32_t p;
+         int ret = 0;
+-        if (rt_mb_recv(env->mb_handle, (rt_uint32_t *)&p, RT_WAITING_FOREVER) == RT_EOK)
++        if (rt_mb_recv(env->mb_handle, &p, rt_tick_from_millisecond(100)) == RT_EOK)
+         {
+             //LOG_I("ble_dfu_flash_write %d", p);
+             fwrite = (flash_write_package_t *)p;
+@@ -1047,16 +1278,25 @@ static void ble_dfu_package_flash()
+             {
+             case DFU_FLASH_MSG_TYPE_DATA:
+                 //LOG_I("ble_dfu_flash_write OFFSET %d, SIZE %d, addr 0x%x",fwrite->offset, fwrite->size, fwrite->base_addr + fwrite->offset);
+-                dfu_flash_write(fwrite->base_addr + fwrite->offset, fwrite->data, fwrite->size);
+-
++                if (g_dfu_write_failed)
++                {
++                    rt_free(fwrite);
++                    break;
++                }
++                ret = dfu_flash_write(fwrite->base_addr + fwrite->offset, fwrite->data, fwrite->size);
++                if (ret == 0)
++                {
++                    g_dfu_written_count = fwrite->offset / 2048u + 1u;
++                    if (!micband_ota_transfer_progress(env->prog.all_length, env->prog.all_count, env->prog.crc, g_dfu_written_count))
++                        ret = -1;
++                }
+                 rt_free(fwrite);
+-
+                 if (ret != 0)
+                 {
+-                    LOG_I("ble_dfu_flash_write %d", ret);
+-                    OS_ASSERT(0);
++                    g_dfu_write_failed = 1;
++                    micband_ota_transfer_finish(0);
+                 }
+-                dfu_package_image_packet_rsp(env, 0, 0, env->prog.current_count);
++                dfu_package_image_packet_rsp(env, ret == 0 ? DFU_ERR_NO_ERR : DFU_ERR_FLASH, 0, g_dfu_written_count);
+                 break;
+             case DFU_FLASH_MSG_TYPE_EXIT:
+                 LOG_I("DFU_FLASH_MSG_TYPE_EXIT");
+@@ -1069,6 +1309,9 @@ static void ble_dfu_package_flash()
+                 if (ret != 0)
+                 {
+                     status = DFU_ERR_FLASH;
++                    g_dfu_write_failed = 1;
++                    micband_ota_transfer_finish(0);
++                    g_dfu_close_requested = 1;
+                 }
+                 else
+                 {
+@@ -1079,6 +1322,12 @@ static void ble_dfu_package_flash()
+                 break;
+             }
+         }
++        else if (g_dfu_close_requested ||
++                 !micband_ota_packet_allowed(env->prog.all_length, env->prog.all_count, env->prog.crc))
++        {
++            /* A full queue may reject EXIT; timeout after draining still closes reliably. */
++            thread_run = 0;
++        }
+     }
+ 
+     if (env->mb_handle)
+@@ -1087,6 +1336,7 @@ static void ble_dfu_package_flash()
+         rt_mb_delete(env->mb_handle);
+         env->mb_handle = NULL;
+     }
++    env->prog.current_count = g_dfu_written_count;
+     env->dfu_flash_thread = NULL;
+ }
+ 
+@@ -1097,7 +1347,11 @@ static rt_thread_t ble_dfu_package_flash_thread_start()
+     tid = rt_thread_create("ble_dfu_package", ble_dfu_package_flash, NULL, 4096, RT_MAIN_THREAD_PRIORITY + 5, 10);
+     if (tid != RT_NULL)
+     {
+-        rt_thread_startup(tid);
++        if (rt_thread_startup(tid) != RT_EOK)
++        {
++            rt_thread_delete(tid);
++            tid = RT_NULL;
++        }
+     }
+     return tid;
+ }
+@@ -1105,6 +1359,7 @@ static rt_thread_t ble_dfu_package_flash_thread_start()
+ void dfu_protocol_packet_handler(dfu_tran_protocol_t *msg, uint16_t length)
+ {
+     DFU_ERR_CHECK(msg);
++    if (length < sizeof(*msg) || msg->length != length - sizeof(*msg)) return;
+     dfu_ctrl_env_t *env = dfu_ctrl_get_env();
+     env->current_command = msg->message_id;
+ 
+@@ -1139,6 +1394,8 @@ void dfu_ctrl_last_packet_handler()
+ static void dfu_flash_exit_msg_send()
+ {
+     dfu_ctrl_env_t *env = dfu_ctrl_get_env();
++    if (g_dfu_close_requested) return;
++    g_dfu_close_requested = 1;
+ 
+     rt_thread_t thread;
+     thread = env->dfu_flash_thread;
+@@ -1149,9 +1406,12 @@ static void dfu_flash_exit_msg_send()
+         {
+             flash_write_package_t *fwrite;
+             fwrite = rt_malloc(sizeof(flash_write_package_t));
+-            OS_ASSERT(fwrite);
+-            fwrite->msg_type = DFU_FLASH_MSG_TYPE_EXIT;
+-            rt_mb_send(env->mb_handle, (rt_uint32_t)fwrite);
++            if (fwrite)
++            {
++                fwrite->msg_type = DFU_FLASH_MSG_TYPE_EXIT;
++                if (rt_mb_send(env->mb_handle, (rt_uint32_t)fwrite) != RT_EOK)
++                    rt_free(fwrite); // Worker also observes close_requested on its finite wait.
++            }
+         }
+     }
+ }
+@@ -1190,7 +1450,7 @@ void dfu_serial_transport_error_handle(uint8_t error)
+     {
+         if (env->prog.state == DFU_CTRL_TRAN_START)
+         {
+-            dfu_package_image_packet_rsp(env, DFU_ERR_INDEX_ERROR, 1, env->prog.current_count);
++            dfu_package_image_packet_rsp(env, DFU_ERR_INDEX_ERROR, 1, g_dfu_written_count);
+         }
+         break;
+     }
+@@ -1255,4 +1515,4 @@ uint8_t dfu_ctrl_reset_handler(void)
+     return 0;
+ }
+ 
+-#endif
+\ No newline at end of file
++#endif
+diff --git a/middleware/dfu/dfu_install.c b/middleware/dfu/dfu_install.c
+index 54f835ff..206dd875 100644
+--- a/middleware/dfu/dfu_install.c
++++ b/middleware/dfu/dfu_install.c
+@@ -123,7 +123,8 @@ static int dfu_decompress(dfu_image_header_int_t *header, uint8_t *dfu_key, uint
+                 {
+                     write_size = len_left;
+                 }
+-                dfu_packet_write_flash(header, *uncompress_offset + write_offset, uncompress_buf + write_offset, write_size);
++                if (dfu_packet_write_flash(header, *uncompress_offset + write_offset,
++                                           uncompress_buf + write_offset, write_size) != 0) return -1;
+ 
+                 len_left -= write_size;
+                 write_offset += write_size;
+@@ -131,7 +132,7 @@ static int dfu_decompress(dfu_image_header_int_t *header, uint8_t *dfu_key, uint
+         }
+         else
+         {
+-            dfu_packet_write_flash(header, *uncompress_offset, uncompress_buf, *pksize);
++            if (dfu_packet_write_flash(header, *uncompress_offset, uncompress_buf, *pksize) != 0) return -1;
+         }
+     }
+     //LOG_D("pk len %d", *packet_len);
+@@ -573,51 +574,51 @@ int dfu_img_install_lcpu_rom_patch(dfu_ctrl_env_t *env)
+     return r;
+ }
+ 
++static int dfu_package_copy_checked(uint8_t image_id, uint32_t length, uint32_t image_offset)
++{
++    dfu_image_header_int_t header = {0};
++    header.img_id = image_id;
++    header.length = length;
++    uint8_t *copy_data = malloc(2048);
++    uint8_t *verify_data = malloc(2048);
++    int result = -1;
++    if (!copy_data || !verify_data || dfu_packet_erase_flash(&header, 0, length) != 0) goto done;
++    for (uint32_t offset = 0; offset < length; )
++    {
++        const uint32_t size = length - offset < 2048 ? length - offset : 2048;
++        if (dfu_flash_read(DFU_DOWNLOAD_REGION_START_ADDR + image_offset + offset, copy_data, size) != 0 ||
++            dfu_packet_write_flash(&header, offset, copy_data, size) != 0 ||
++            dfu_packet_read_flash(&header, offset, verify_data, size) != 0 ||
++            memcmp(copy_data, verify_data, size) != 0) goto done;
++        offset += size;
++    }
++    result = 0;
++done:
++    free(copy_data);
++    free(verify_data);
++    return result;
++}
++
+ int dfu_image_install_flash_package(dfu_ctrl_env_t *env, uint8_t image_id, uint32_t length, uint32_t image_offset, uint8_t image_flag)
+ {
+     if (image_flag == 0)
+     {
+         LOG_I("dfu_image_install_flash_package copy");
+-        dfu_image_header_int_t *header = malloc(sizeof(dfu_image_header_int_t));
+-        header->flag = 0;
+-        header->img_id = image_id;
+-        header->length = length;
+-
+-        dfu_packet_erase_flash(header, 0, length);
+-
+-        uint32_t process_len = 0;
+-        uint32_t copy_size = 2048;
+-        uint8_t *copy_data = malloc(copy_size);
+-
+-        while (process_len < length)
+-        {
+-            if (process_len + copy_size >= length)
+-            {
+-                copy_size = length - process_len;
+-            }
+-
+-            dfu_flash_read(DFU_DOWNLOAD_REGION_START_ADDR + image_offset + process_len, copy_data, copy_size);
+-            dfu_packet_write_flash(header, process_len, copy_data, copy_size);
+-
+-            process_len += copy_size;
+-        }
+-
+-        free(copy_data);
+-        free(header);
+-        return 0;
++        return dfu_package_copy_checked(image_id, length, image_offset);
+     }
+ 
+     LOG_I("dfu_image_install_flash_package");
+     dfu_image_header_int_t *header = malloc(sizeof(dfu_image_header_int_t));
++    if (!header) return -1;
+ 
+     uint8_t *dfu_key = NULL;
+ 
+     uint8_t img_header_get = 1;
+-    uint32_t total_len, total_uncompress_len, packet_len, total_hdr_len = 0, uncompress_offset = 0;
++    uint32_t total_len, total_uncompress_len = 0, packet_len, total_hdr_len = 0, uncompress_offset = 0;
+     uint8_t *compress_buf = NULL, *uncompress_buf = NULL;
+     uint8_t *dfu_temp;
+     dfu_temp = malloc(DFU_MAX_BLK_SIZE);
+-    OS_ASSERT(dfu_temp);
++    if (!dfu_temp) { free(header); return -1; }
+     uint32_t offset = 0, com_offset = 0, pksize = 0;
+     int r = DFU_SUCCESS;
+     uint32_t blksize, body_size = 0, comp_len, blk_offset = 0;
+@@ -647,7 +648,8 @@ int dfu_image_install_flash_package(dfu_ctrl_env_t *env, uint8_t image_id, uint3
+ 
+         //HAL_sw_breakpoint();
+         //dfu_read_storage_data(header, offset, dfu_temp + blk_offset, blksize);
+-        dfu_flash_read(DFU_DOWNLOAD_REGION_START_ADDR + image_offset + offset, dfu_temp + blk_offset, blksize);
++        if (dfu_flash_read(DFU_DOWNLOAD_REGION_START_ADDR + image_offset + offset,
++                           dfu_temp + blk_offset, blksize) != 0) { r = -1; goto END; }
+ 
+         header->flag &= ~DFU_FLAG_COMPRESS;
+         //header->flag &= ~DFU_FLAG_ENC;
+@@ -680,7 +682,7 @@ int dfu_image_install_flash_package(dfu_ctrl_env_t *env, uint8_t image_id, uint3
+                 g_is_nand_flash = 0;
+             }
+ 
+-            dfu_packet_erase_flash(header, 0, total_uncompress_len);
++            if (dfu_packet_erase_flash(header, 0, total_uncompress_len) != 0) { r = -1; goto END; }
+ 
+             packet_len = ((dfu_compress_packet_header_t *)(dfu_temp + sizeof(struct img_header_compress_info)))->packet_len;
+ 
+@@ -903,6 +905,7 @@ END:
+     LOG_I("total len %d, uncom len %d, compress buf %x\r\n", total_len, total_uncompress_len, compress_buf);
+     //RT_ASSERT(compress_buf == NULL);
+     free(uncompress_buf);
++    free(compress_buf);
+     //free(enc_data);
+     free(dfu_temp);
+ 
+@@ -918,6 +921,7 @@ END:
+         // dfu_ctrl_update_prog_info(env);
+     }
+ 
++    if (r == DFU_SUCCESS && total_uncompress_len != 0) r = -1;
+     LOG_I("Instasll r %d\r\n", r);
+     return r;
+ }
+diff --git a/middleware/dfu/dfu_port.c b/middleware/dfu/dfu_port.c
+index 50762832..7adaa4ea 100644
+--- a/middleware/dfu/dfu_port.c
++++ b/middleware/dfu/dfu_port.c
+@@ -359,6 +359,10 @@ int8_t dfu_protocol_packet_send(uint8_t *data)
+ }
+ 
+ #ifdef BSP_BLE_SERIAL_TRANSMISSION
++#ifdef OTA_55X
++extern int micband_ota_transport_allowed(uint8_t conn_index);
++int micband_dfu_transport_hooks_version(void) { return 1; }
++#endif
+ static void ble_dfu_serial_callback(uint8_t event, uint8_t *data)
+ {
+     if (!data)
+@@ -381,7 +385,9 @@ static void ble_dfu_serial_callback(uint8_t event, uint8_t *data)
+                 && t_data->cate_id == BLE_DFU_CATEID)
+         {
+ #ifdef OTA_55X
+-            dfu_protocol_packet_handler((dfu_tran_protocol_t *)t_data->data, t_data->len);
++            /* Serial handle is the originating conn_idx, not the latest global peer. */
++            if (micband_ota_transport_allowed(t_data->handle))
++                dfu_protocol_packet_handler((dfu_tran_protocol_t *)t_data->data, t_data->len);
+ #endif
+ 
+ #ifdef OTA_56X_NAND
+@@ -399,6 +405,7 @@ static void ble_dfu_serial_callback(uint8_t event, uint8_t *data)
+             dfu_protocol_close_handler();
+         }
+     }
++    break;
+     case BLE_SERIAL_TRAN_ERROR:
+     {
+         ble_serial_tran_error_t *error = (ble_serial_tran_error_t *)data;
+diff --git a/rtos/rtthread/bsp/sifli/drivers/drv_adc.c b/rtos/rtthread/bsp/sifli/drivers/drv_adc.c
+index a8b44234..b2aac605 100644
+--- a/rtos/rtthread/bsp/sifli/drivers/drv_adc.c
++++ b/rtos/rtthread/bsp/sifli/drivers/drv_adc.c
+@@ -512,7 +512,9 @@ static rt_err_t sifli_get_adc_value(struct rt_adc_device *device, rt_uint32_t ch
+ #ifdef BSP_GPADC_SUPPORT_MULTI_CH_SAMPLING
+     rt_kprintf("ch[%d]origin:%d, voltage:%d;\n", channel, adc_origin, *value);
+ #else
+-    rt_kprintf("ch[%d]voltage=%d;\n", channel, *value);
++#ifdef MICBAND_ADC_VERBOSE_LOG
++    rt_kprintf("ch[%d]voltage=%d;\n", channel, *value);
++#endif
+ #endif
+     r = rt_sem_release(&gpadc_lock);
+     RT_ASSERT(RT_EOK == r);
+diff --git a/rtos/rtthread/bsp/sifli/drivers/drv_spi.c b/rtos/rtthread/bsp/sifli/drivers/drv_spi.c
+index c48f6a18..b7385cf6 100644
+--- a/rtos/rtthread/bsp/sifli/drivers/drv_spi.c
++++ b/rtos/rtthread/bsp/sifli/drivers/drv_spi.c
+@@ -28,6 +28,16 @@
+ #define LOG_TAG              "drv.spi"
+ #include <drv_log.h>
+ 
++/* Error-path recovery for SPI HAL: stop DMA, unlock the handle and clear state. */
++/* Original code only reset State; leaked HAL lock left later calls permanently HAL_BUSY. */
++static void micband_spi_unwedge(SPI_HandleTypeDef *hspi)
++{
++    HAL_SPI_DMAStop(hspi);
++    __HAL_UNLOCK(hspi);
++    hspi->State = HAL_SPI_STATE_READY;
++    hspi->ErrorCode = HAL_SPI_ERROR_NONE;
++}
++
+ enum
+ {
+ #ifdef BSP_USING_SPI1
+@@ -781,7 +791,7 @@ __EXIT:
+     if (HAL_OK != state)
+     {
+         LOG_E("spi frame transfer errorB : %d, errcode=%x", state, HAL_SPI_GetError(spi_handle));
+-        spi_handle->State = HAL_SPI_STATE_READY;
++        micband_spi_unwedge(spi_handle);
+     }
+ 
+ #ifdef RT_USING_PM
+@@ -848,7 +858,7 @@ HAL_StatusTypeDef spi_frame_xfer(struct rt_spi_device *device, struct rt_spi_mes
+     if (state != HAL_OK)
+     {
+         LOG_E("spi frame transfer errorA : %d, errcode=%x", state, HAL_SPI_GetError(spi_handle));
+-        spi_handle->State = HAL_SPI_STATE_READY;
++        micband_spi_unwedge(spi_handle);
+         return state;
+     }
+     else
+@@ -885,7 +895,7 @@ HAL_StatusTypeDef spi_frame_xfer(struct rt_spi_device *device, struct rt_spi_mes
+     if (state != HAL_OK)
+     {
+         LOG_E("spi frame transfer errorB : %d, errcode=%x", state, HAL_SPI_GetError(spi_handle));
+-        spi_handle->State = HAL_SPI_STATE_READY;
++        micband_spi_unwedge(spi_handle);
+     }
+ 
+     return state;
+@@ -1056,7 +1066,7 @@ static rt_uint32_t spixfer(struct rt_spi_device *device, struct rt_spi_message *
+         if (state != HAL_OK)
+         {
+             LOG_E("spi(%x) transfer errorA : %d, errcode=%x", spi_handle->Instance, state, HAL_SPI_GetError(spi_handle));
+-            spi_handle->State = HAL_SPI_STATE_READY;
++            micband_spi_unwedge(spi_handle);
+             break;
+         }
+         else
+@@ -1097,7 +1107,7 @@ static rt_uint32_t spixfer(struct rt_spi_device *device, struct rt_spi_message *
+         if (state != HAL_OK)
+         {
+             LOG_E("spi(%x) transfer errorB : %d, errcode=%x", spi_handle->Instance, state, HAL_SPI_GetError(spi_handle));
+-            spi_handle->State = HAL_SPI_STATE_READY;
++            micband_spi_unwedge(spi_handle);
+             break;
+         }
+ 
+diff --git a/rtos/rtthread/components/dfs/filesystems/elmfat/ff.c b/rtos/rtthread/components/dfs/filesystems/elmfat/ff.c
+index ebb5ac34..f68b2df7 100644
+--- a/rtos/rtthread/components/dfs/filesystems/elmfat/ff.c
++++ b/rtos/rtthread/components/dfs/filesystems/elmfat/ff.c
+@@ -5567,6 +5567,9 @@ FRESULT f_getfree(
+                     while (--clst);
+                 }
+             }
++#if defined(MICBAND_SF32LB52_RECORDER) && MICBAND_SF32LB52_RECORDER
++            if (res != FR_OK) LEAVE_FF(fs, res);   /* Never publish a partial count to FSInfo */
++#endif
+             *nclst = nfree;         /* Return the free clusters */
+             fs->free_clst = nfree;  /* Now free_clst is valid */
+             fs->fsi_flag |= 1;      /* FAT32: FSInfo is to be updated */
+diff --git a/rtos/rtthread/components/drivers/spi/spi_msd.c b/rtos/rtthread/components/drivers/spi/spi_msd.c
+index 6e89b91e..f5db842e 100644
+--- a/rtos/rtthread/components/drivers/spi/spi_msd.c
++++ b/rtos/rtthread/components/drivers/spi/spi_msd.c
+@@ -454,7 +454,10 @@ static rt_err_t _read_block(struct rt_spi_device *device, void *buffer, uint32_t
+         message.cs_take = message.cs_release = 0;
+ 
+         /* transfer message */
+-        device->bus->ops->xfer(device, &message);
++        if (device->bus->ops->xfer(device, &message) != message.length)
++        {
++            return RT_EIO;
++        }
+     } /* read data */
+ 
+     /* get crc */
+@@ -468,7 +471,10 @@ static rt_err_t _read_block(struct rt_spi_device *device, void *buffer, uint32_t
+         message.cs_take = message.cs_release = 0;
+ 
+         /* transfer message */
+-        device->bus->ops->xfer(device, &message);
++        if (device->bus->ops->xfer(device, &message) != message.length)
++        {
++            return RT_EIO;
++        }
+     } /* get crc */
+ 
+     return RT_EOK;
+diff --git a/rtos/rtthread/components/dfs/filesystems/elmfat/dfs_elm.c b/rtos/rtthread/components/dfs/filesystems/elmfat/dfs_elm.c
+index 77b82a7..fa6fdfc 100644
+--- a/rtos/rtthread/components/dfs/filesystems/elmfat/dfs_elm.c
++++ b/rtos/rtthread/components/dfs/filesystems/elmfat/dfs_elm.c
+@@ -479,7 +479,18 @@ int dfs_elm_open(struct dfs_fd *file)
+             if (file->flags & O_APPEND)
+             {
+                 /* seek to the end of file */
++#if defined(MICBAND_SF32LB52_RECORDER) && MICBAND_SF32LB52_RECORDER == 1
++                result = f_lseek(fd, file->size);
++                if (result != FR_OK || f_tell(fd) != file->size)
++                {
++                    /* The open has not been published. Release only this private file. */
++                    (void)file->fops->close(file);
++                    return result == FR_OK ? -EIO : elm_result_to_dfs(result);
++                }
++#else /* Keep the existing DFU assertion line numbers. */
++#line 481
+                 f_lseek(fd, f_size(fd));
++#endif
+                 file->pos = fd->fptr;
+             }
+         }
+@@ -516,7 +527,17 @@ int dfs_elm_close(struct dfs_fd *file)
+         RT_ASSERT(fd != RT_NULL);
+ 
+         result = f_close(fd);
++#if defined(MICBAND_SF32LB52_RECORDER) && MICBAND_SF32LB52_RECORDER == 1
++#if FF_FS_LOCK != 0
++#error "Closing a failed FatFs file requires releasing its file lock"
++#endif
++        /* There is no FatFs file lock table. Even a failed final flush ends ownership. */
++        file->data = RT_NULL;
++        file->flags &= ~DFS_F_OPEN;
++#else /* Keep the existing DFU assertion line numbers. */
++#line 518
+         if (result == FR_OK)
++#endif
+         {
+             /* release memory */
+             if (fd->cltbl)
+@@ -628,6 +649,15 @@ int dfs_elm_write(struct dfs_fd *file, const void *buf, size_t len)
+     /* update position and file size */
+     file->pos  = fd->fptr;
+     file->size = f_size(fd);
++#if defined(MICBAND_SF32LB52_RECORDER) && MICBAND_SF32LB52_RECORDER == 1
++    /* The caller may continue a short write. Never replay a prefix on a hard error. */
++    if (result == FR_OK && byte_write < len)
++        return byte_write ? (int)byte_write : -ENOSPC;
++    if (result == FR_DISK_ERR || result == FR_TIMEOUT)
++        return elm_result_to_dfs(result);
++#else /* Keep the existing DFU assertion line numbers. */
++#line 630
++#endif
+     if (result == FR_OK)
+     {
+         if (byte_write != len)
+diff --git a/rtos/rtthread/components/dfs/src/dfs_file.c b/rtos/rtthread/components/dfs/src/dfs_file.c
+index 0fa5e7e..d4049ed 100644
+--- a/rtos/rtthread/components/dfs/src/dfs_file.c
++++ b/rtos/rtthread/components/dfs/src/dfs_file.c
+@@ -129,11 +129,18 @@ int dfs_file_close(struct dfs_fd *fd)
+     if (fd == NULL)
+         return -ENXIO;
+ 
++#if defined(MICBAND_SF32LB52_RECORDER) && MICBAND_SF32LB52_RECORDER == 1
++    const int was_open = fd->flags & DFS_F_OPEN;
++#endif
+     if (fd->fops->close != NULL)
+         result = fd->fops->close(fd);
+ 
+-    /* close fd error, return */
++#if defined(MICBAND_SF32LB52_RECORDER) && MICBAND_SF32LB52_RECORDER == 1
++    /* An error may still have consumed the open file. */
++    if (result < 0 && (!was_open || (fd->flags & DFS_F_OPEN)))
++#else
+     if (result < 0)
++#endif
+         return result;
+ 
+     rt_free(fd->path);
+diff --git a/rtos/rtthread/components/dfs/src/dfs_posix.c b/rtos/rtthread/components/dfs/src/dfs_posix.c
+index 1384a8a..c3f13b5 100644
+--- a/rtos/rtthread/components/dfs/src/dfs_posix.c
++++ b/rtos/rtthread/components/dfs/src/dfs_posix.c
+@@ -95,7 +95,15 @@ int close(int fd)
+         return -1;
+     }
+ 
++#if defined(MICBAND_SF32LB52_RECORDER) && MICBAND_SF32LB52_RECORDER == 1
++    const int was_open = d->flags & DFS_F_OPEN;
++#endif
+     result = dfs_file_close(d);
++#if defined(MICBAND_SF32LB52_RECORDER) && MICBAND_SF32LB52_RECORDER == 1
++    /* Drop the open reference only if the close consumed it. */
++    if (result < 0 && was_open && !(d->flags & DFS_F_OPEN))
++        fd_put(d);
++#endif
+     fd_put(d);
+ 
+     if (result < 0)

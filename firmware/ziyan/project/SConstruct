@@ -1,0 +1,92 @@
+import os
+import rtconfig
+import shlex
+import shutil
+import building
+from building import *
+
+SIFLI_SDK = os.getenv("SIFLI_SDK")
+if not SIFLI_SDK:
+    print("Please run export.ps1 in the SiFli SDK root before building.")
+    exit()
+
+# Apply to every child image without changing the shared SDK or disabling assertions.
+_release_maps = []
+for _root, _replacement in (
+    (SIFLI_SDK, "sdk"),
+    (os.path.join(Dir("#").abspath, "../../.."), "app"),
+):
+    _paths = {os.path.abspath(_root), os.path.realpath(_root)}
+    _tmp = os.path.realpath("/tmp")
+    if _tmp != "/tmp":
+        for _path in tuple(_paths):
+            if _path.startswith(_tmp + os.sep):
+                _paths.add("/tmp" + _path[len(_tmp):])
+    _release_maps.extend(
+        shlex.quote("-ffile-prefix-map=" + _path + "=" + _replacement)
+        for _path in sorted(_paths)
+    )
+_release_flags = " " + " ".join(_release_maps)
+_original_sifli_gcc_env = building.SifliGccEnv
+
+
+def _release_sifli_gcc_env(cpu):
+    _original_sifli_gcc_env(cpu)
+    for _name in ("CFLAGS", "CXXFLAGS", "CCFLAGS"):
+        setattr(rtconfig, _name, getattr(rtconfig, _name) + _release_flags)
+
+
+building.SifliGccEnv = _release_sifli_gcc_env
+
+# The SDK otherwise compiles both its installed board and this external copy.
+_project_boards = os.path.realpath(os.path.join(Dir("#").abspath, "../boards"))
+_original_get_depend = building.GetDepend
+
+
+def _release_get_depend(depend):
+    if depend == "BSP_NO_BOARD_USED" and GetBoardName():
+        board_path, _ = GetBoardPath(GetBoardName())
+        if os.path.dirname(os.path.realpath(board_path)) == _project_boards:
+            return True
+    return _original_get_depend(depend)
+
+
+building.GetDepend = _release_get_depend
+
+PrepareEnv()
+
+AddOption(
+    "--lcpu",
+    dest="lcpu",
+    nargs=1,
+    type="string",
+    action="store",
+    metavar="DIR",
+    help="Optional prebuilt LCPU image source path",
+)
+
+AddBootLoader(SIFLI_SDK, rtconfig.CHIP)
+
+lcpu_path = GetOption("lcpu")
+if lcpu_path is not None:
+    shutil.copyfile(lcpu_path, "../src/lcpu_img.c")
+else:
+    AddLCPU(SIFLI_SDK, rtconfig.CHIP, "../src/lcpu_img.c")
+
+SifliEnv()
+
+TARGET = rtconfig.OUTPUT_DIR + rtconfig.TARGET_NAME + "." + rtconfig.TARGET_EXT
+objs = PrepareBuilding(None)
+env = GetCurrentEnv()
+
+DoBuilding(TARGET, objs)
+# BLE OTA: ENABLE_DFU 置位时把 SDK example/dfu 作为子工程构建 dfu.bin,
+# 并经 ftab 登记进 DFU_FLASH_CODE 分区(必须在 AddFTAB 之前,参考 peripheral_with_ota)
+if GetDepend("ENABLE_DFU"):
+    AddDFU(SIFLI_SDK)
+AddFTAB(SIFLI_SDK, rtconfig.CHIP)
+GenDownloadScript(env)
+
+objs = SConscript("SConscript", exports=["env"])
+
+Return("objs")

@@ -1,0 +1,17 @@
+from building import *
+Import("SIFLI_SDK")
+
+cwd = GetCurrentDir()
+
+src = Glob('./*.c')
+path =  [cwd,
+         os.path.join(cwd, '../include')]
+
+# External boards still need the SDK's shared drivers and chip include paths.
+group = []
+if GetDepend("BSP_NO_BOARD_USED"):
+    group += SConscript(os.path.join(SIFLI_SDK, "customer/boards/common/SConscript"),
+                       variant_dir="sdk_common", duplicate=0)
+group += DefineGroup('Drivers', src, depend = ['BSP_USING_BOARD_SF32LB52_MICBAND_V2'], CPPPATH = path)
+
+Return('group')

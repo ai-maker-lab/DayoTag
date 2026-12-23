@@ -1,0 +1,30 @@
+from building import *
+
+cwd = GetCurrentDir()
+src = Glob("*.cpp") + Glob("*.c")
+Import("SIFLI_SDK")
+
+CPPPATH = [
+    cwd,
+    SIFLI_SDK + "/external/opus-1.4/include",
+]
+
+group = DefineGroup(
+    "micband_sf32lb52_recorder",
+    src,
+    depend=["MICBAND_SF32LB52_RECORDER", "PKG_LIB_OPUS"],
+    CPPPATH=CPPPATH,
+)
+
+# rnnoise/ ships librnnoise.a, a prebuilt static library (RNNoise v0.1.1,
+# BSD-3-Clause). See rnnoise/COPYING, rnnoise/README.md and
+# THIRD-PARTY-NOTICES.txt. micband_denoise_api.h declares the functions used.
+group = group + DefineGroup(
+    "micband_rnnoise",
+    [],
+    depend=["MICBAND_SF32LB52_RECORDER"],
+    LIBS=["rnnoise"],
+    LIBPATH=[cwd + "/rnnoise"],
+)
+
+Return("group")

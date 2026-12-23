@@ -1,0 +1,33 @@
+config BF0_HCPU
+    bool
+    default y
+
+# BLE OTA: ENABLE_DFU 置位时构建并嵌入 dfu.bin 安装器镜像
+config ENABLE_DFU
+    bool "Build & embed BLE DFU installer image (OTA)"
+    default n
+
+config CUSTOM_MEM_MAP
+    bool
+    select custom_mem_map
+    default y
+
+menu "Micband SF32LB52 recorder"
+
+config MICBAND_SF32LB52_RECORDER
+    bool "Enable Micband recorder"
+    default y
+
+config MICBAND_SF32_DEVICE_ID
+    string "Micband device id"
+    default "sf32lb52"
+
+config MICBAND_SF32_STORAGE_ROOT
+    string "Recorder storage root"
+    default "/micband"
+
+config MICBAND_SF32_SAMPLE_RATE
+    int "Recorder sample rate"
+    default 16000
+
+endmenu

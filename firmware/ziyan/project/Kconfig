@@ -1,0 +1,3 @@
+# Kconfig root for the Micband SF32LB52 recorder app.
+source "$SIFLI_SDK/Kconfig.v2"
+rsource "Kconfig.proj"

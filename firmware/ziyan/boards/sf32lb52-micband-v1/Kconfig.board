@@ -1,0 +1,7 @@
+config ASIC
+    bool 
+    default y 
+
+config MICBAND_SDCARD_POWER_FROM_VOUT2
+    bool
+    default y

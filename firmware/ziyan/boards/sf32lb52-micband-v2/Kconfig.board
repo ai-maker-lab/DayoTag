@@ -1,0 +1,14 @@
+config ASIC
+    bool
+    default y
+
+config MICBAND_SDCARD_POWER_FROM_VOUT2
+    bool
+    default y
+
+# V2 e-ink board (SCH_v2.0). Board-specific branches use this symbol:
+# charger (external LGS4056), audio (PDM dual mic), display (6-color e-ink) and buzzer.
+# V1 builds do not include this board and do not define the symbol.
+config MICBAND_HW_V2
+    bool
+    default y
