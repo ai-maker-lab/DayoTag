@@ -121,6 +121,23 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      # Name, size and type of every symbol in the linked image. The link order
+      # differs between machines, so two builds are compared by symbol size.
+      - name: Symbol table
+        run: |
+          deps="$RUNNER_TEMP/fw-deps"
+          nm="$(find "$deps/sifli-tools" -type f -name arm-none-eabi-nm | head -n 1)"
+          elf="$deps/work-${{ matrix.board }}/firmware/ziyan/project/build_sf32lb52-micband-${{ matrix.board }}_hcpu/main.elf"
+          "$nm" -S --defined-only "$elf" | awk 'NF == 4 {print $4, $2, $3}' | LC_ALL=C sort > "symbols-${{ matrix.board }}.txt"
+          wc -l "symbols-${{ matrix.board }}.txt"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: symbols-${{ matrix.board }}
+          path: symbols-${{ matrix.board }}.txt
+          if-no-files-found: error
+          retention-days: 30
+
   # A tag named firmware-v<x.y> (for example firmware-v15.50) publishes both
   # images as a release. A tag with a suffix (firmware-v15.50-rc1) publishes a
   # pre-release. Neither is marked "Latest", so the repository's latest release
