@@ -134,6 +134,11 @@ jobs:
     permissions:
       contents: write
     steps:
+      # Only the hand-written release notes are needed from the repository.
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: release-notes
+
       - uses: actions/download-artifact@v8
         with:
           pattern: dayotag-firmware-*
@@ -160,17 +165,26 @@ jobs:
           case "$version" in
             *-*) flags+=(--prerelease) ;;
           esac
+          # release-notes/15.50.md serves firmware-v15.50 and firmware-v15.50-rc1.
+          # Without that file the release gets the short default text.
+          custom="release-notes/${version%%-*}.md"
           {
-            echo "由 CI 从标签 ${GITHUB_REF_NAME} (${GITHUB_SHA}) 构建."
+            if [ -f "$custom" ]; then
+              cat "$custom"
+            else
+              echo "- 只含两块板的主程序镜像 main.bin, 不是串口完整烧录包."
+              echo "- V1 和 V2 的镜像不能混刷."
+              echo "- 源码和构建方法见 firmware 分支."
+            fi
             echo
-            echo "- 只含两块板的主程序镜像 main.bin, 不是串口完整烧录包."
-            echo "- V1 和 V2 的镜像不能混刷."
-            echo "- 源码和构建方法见 firmware 分支."
+            echo "### 校验值"
+            echo
+            echo "由 CI 从标签 ${GITHUB_REF_NAME} (${GITHUB_SHA}) 构建, 发布日期 $(date -u +%Y-%m-%d)."
             echo
             echo '```'
             cat out/SHA256SUMS.txt
             echo '```'
           } > notes.md
           gh release create "$GITHUB_REF_NAME" "${flags[@]}" \
-            --title "DayoTag firmware ${version}" \
+            --title "DayoTag 固件 ${version}" \
             --notes-file notes.md out/*
